@@ -91,10 +91,10 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { watch } from 'node:fs';
+import { watchFile, unwatchFile } from 'node:fs';
 import { mkdir, open, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { join } from 'node:path';
 import type { ExecEvent, Logger } from '@repo/shared';
 import { createNoOpLogger } from '@repo/shared';
 import type { Subprocess } from 'bun';
@@ -1074,68 +1074,50 @@ export class Session {
    */
   private async waitForExitCode(exitCodeFile: string): Promise<number> {
     return new Promise((resolve, reject) => {
-      const dir = dirname(exitCodeFile);
-      const filename = basename(exitCodeFile);
-      let resolved = false; // First detector wins, others bail out
+      let resolved = false;
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
-      // STEP 1: fs.watch for fast detection (may miss rename events on some filesystems)
-      const watcher = watch(dir, async (_eventType, changedFile) => {
+      const cleanup = () => {
+        unwatchFile(exitCodeFile);
+        if (timeoutId) clearTimeout(timeoutId);
+      };
+
+      // Use fs.watchFile for file-specific watching (avoids O(n²) event storm from directory watching)
+      // This uses stat polling internally, more efficient than watch(directory) + manual setInterval polling
+      watchFile(exitCodeFile, { persistent: false, interval: 50 }, async (curr, prev) => {
         if (resolved) return;
 
-        if (changedFile === filename) {
+        // File was created/modified (size changed from 0 or mtime changed)
+        if (curr.size > 0 && (prev.size === 0 || curr.mtimeMs !== prev.mtimeMs)) {
           try {
             const exitCode = await Bun.file(exitCodeFile).text();
             resolved = true;
-            watcher.close();
-            clearInterval(pollInterval);
+            cleanup();
             resolve(parseInt(exitCode.trim(), 10));
           } catch {
-            // Ignore transient read errors (e.g., ENOENT right after event)
-            // Polling or a subsequent watch event will handle it.
+            // Ignore transient read errors, next stat poll will handle it
           }
         }
       });
 
-      // STEP 2: Set up polling fallback (fs.watch can miss rename events on some filesystems)
-      const pollInterval = setInterval(async () => {
-        if (resolved) return;
-
-        try {
-          const exists = await Bun.file(exitCodeFile).exists();
-          if (exists) {
-            resolved = true;
-            watcher.close();
-            clearInterval(pollInterval);
-            const exitCode = await Bun.file(exitCodeFile).text();
-            resolve(parseInt(exitCode.trim(), 10));
-          }
-        } catch (error) {
-          // Ignore polling errors, watcher or next poll will catch it
-        }
-      }, 50); // Poll every 50ms as fallback
-
-      // STEP 3: Set up timeout if configured
+      // Set up timeout if configured
       if (this.commandTimeoutMs !== undefined) {
-        setTimeout(() => {
+        timeoutId = setTimeout(() => {
           if (!resolved) {
             resolved = true;
-            watcher.close();
-            clearInterval(pollInterval);
-            reject(
-              new Error(`Command timeout after ${this.commandTimeoutMs}ms`)
-            );
+            cleanup();
+            reject(new Error(`Command timeout after ${this.commandTimeoutMs}ms`));
           }
         }, this.commandTimeoutMs);
       }
 
-      // STEP 4: Check if file already exists
+      // Check if file already exists (fast path)
       Bun.file(exitCodeFile)
         .exists()
         .then(async (exists) => {
           if (exists && !resolved) {
             resolved = true;
-            watcher.close();
-            clearInterval(pollInterval);
+            cleanup();
             try {
               const exitCode = await Bun.file(exitCodeFile).text();
               resolve(parseInt(exitCode.trim(), 10));
@@ -1144,13 +1126,8 @@ export class Session {
             }
           }
         })
-        .catch((error) => {
-          if (!resolved) {
-            resolved = true;
-            watcher.close();
-            clearInterval(pollInterval);
-            reject(error);
-          }
+        .catch(() => {
+          // File doesn't exist yet, watchFile will handle it
         });
     });
   }
